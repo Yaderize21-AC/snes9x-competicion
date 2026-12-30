@@ -1,0 +1,653 @@
+diff --git a/cpu.cpp b/cpu.cpp
+index f9a06db..c7062e9 100644
+--- a/cpu.cpp
++++ b/cpu.cpp
+@@ -5,6 +5,7 @@
+ \*****************************************************************************/
+ 
+ #include "snes9x.h"
++#include "event.h"
+ #include "memmap.h"
+ #include "dma.h"
+ #include "apu/apu.h"
+@@ -102,6 +103,8 @@ void S9xReset (void)
+ 	memset(Memory.FillRAM, 0, 0x8000);
+ 
+ 	S9xResetBSX();
++	if (S9xEventBoard)
++		S9xEventReset();
+ 	S9xResetCPU();
+ 	S9xResetPPU();
+ 	S9xResetDMA();
+@@ -138,6 +141,9 @@ void S9xSoftReset (void)
+ 	if (Settings.BS)
+ 		S9xResetBSX();
+ 
++	if (S9xEventBoard)
++		S9xEventReset();
++
+ 	S9xSoftResetCPU();
+ 	S9xSoftResetPPU();
+ 	S9xResetDMA();
+diff --git a/cpuexec.cpp b/cpuexec.cpp
+index 0494810..8aded00 100644
+--- a/cpuexec.cpp
++++ b/cpuexec.cpp
+@@ -5,6 +5,7 @@
+ \*****************************************************************************/
+ 
+ #include "snes9x.h"
++#include "event.h"
+ #include "memmap.h"
+ #include "cpuops.h"
+ #include "dma.h"
+@@ -291,6 +292,8 @@ void S9xDoHEventProcessing (void)
+ 			if (CPU.V_Counter >= Timings.V_Max)	// V ranges from 0 to Timings.V_Max - 1
+ 			{
+ 				CPU.V_Counter = 0;
++				if (S9xEventBoard)
++					S9xEventFrame();
+ 
+ 				// From byuu:
+ 				// [NTSC]
+diff --git a/event.cpp b/event.cpp
+new file mode 100644
+index 0000000..d2bb56b
+--- /dev/null
++++ b/event.cpp
+@@ -0,0 +1,206 @@
++// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
++// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
++#include <string.h>
++#include "snes9x.h"
++#include "memmap.h"
++#include "sha256.h"
++#include "event.h"
++
++int S9xEventBoard   = EVENT_NONE;
++int S9xEventMinutes = 6;
++
++static uint8  status, select_reg, timer_active;
++static uint32 seconds_left, cycle_count;
++
++int S9xEventDetect (const uint8 *rom, uint32 size)
++{
++	static const struct { const char *hash; int board; uint32 size; } known[] =
++	{
++		{ "67c1a4917f4cd0fd704b83330a7e91763736c2d2a10a7e12318fdac54cd9c6c6", EVENT_CC92, 0x1c0000 },
++		{ "6c83ee132db777b306caeb2da6f2cd971735fb06805af55979d99028b33bf659", EVENT_CC92, 0x1c0000 },
++		{ "efa28b9ca1c63d953dacb1f77a50e55c137ed025f2e066282fb3be6412b65489", EVENT_CC92, 0x1c0000 },
++		{ "8727da57fefe7fe91655a1c693892a1272a3cda6f1f57b529e06a6617de6ce39", EVENT_CC92, 0x1c0000 },
++		{ "5443a97e9c40e25821a8fb8c91b63c7bd8c3060d9ff888ee6c573b87b53935f4", EVENT_PF94, 0x240000 },
++		{ "7fa4550886acb4d56b86a848ee1fb92e1cd12b87f1e7c0c510227959c041666f", EVENT_PF94, 0x240000 },
++	};
++
++	if (size != 0x1c0000 && size != 0x240000)
++		return EVENT_NONE;
++
++	uint8 digest[32];
++	char  hex[65];
++	sha256sum((uint8 *) rom, size, digest);
++	for (int i = 0; i < 32; i++)
++	{
++		hex[i * 2]     = "0123456789abcdef"[digest[i] >> 4];
++		hex[i * 2 + 1] = "0123456789abcdef"[digest[i] & 15];
++	}
++	hex[64] = 0;
++
++	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
++		if (size == known[i].size && !strcmp(hex, known[i].hash))
++			return known[i].board;
++
++	return EVENT_NONE;
++}
++
++static uint32 mirror (uint32 address, uint32 size)
++{
++	uint32 base = 0, mask = 1 << 23;
++	while (address >= size)
++	{
++		while (!(address & mask))
++			mask >>= 1;
++		address -= mask;
++		if (size > mask)
++		{
++			size -= mask;
++			base += mask;
++		}
++		mask >>= 1;
++	}
++	return base + address;
++}
++
++// Points one 4KB CPU block at whichever of the four ROMs is selected.
++static void map_block (uint32 address)
++{
++	uint32 id = 0, offset, size;
++
++	if (S9xEventBoard == EVENT_CC92)
++	{
++		if (select_reg == 0x09) id = 1;
++		if (select_reg == 0x05) id = 2;
++		if (select_reg == 0x03) id = 3;
++		if ((address & 0x808000) == 0x808000) id = 0;
++
++		offset = ((address & 0x7f0000) >> 1) | (address & 0x7fff);
++		size   = id ? 0x80000 : 0x40000;
++	}
++	else
++	{
++		if (select_reg == 0x09) id = 1;
++		if (select_reg == 0x0c) id = 2;
++		if (select_reg == 0x0a) id = 3;
++		if ((address & 0x208000) == 0x208000) id = 0;
++
++		if (address & 0x400000)
++			offset = address & 0x3fffff;
++		else
++		{
++			offset = address & 0x1fffff;
++			if (id != 2)	// ROM 2 (Mario Kart) is HiROM
++				offset = ((offset & 0x1f0000) >> 1) | (offset & 0x7fff);
++		}
++		size = id == 0 ? 0x40000 : id == 3 ? 0x100000 : 0x80000;
++	}
++
++	static const uint32 start[4] = { 0, 0x40000, 0xc0000, 0x140000 };
++	int block = address >> MEMMAP_SHIFT;
++
++	Memory.Map[block]        = Memory.ROM + start[id] + mirror(offset, size) - (address & 0xffff);
++	Memory.WriteMap[block]   = (uint8 *) CMemory::MAP_NONE;
++	Memory.BlockIsROM[block] = TRUE;
++	Memory.BlockIsRAM[block] = FALSE;
++}
++
++void S9xEventMap (void)
++{
++	for (uint32 bank = 0; bank < 0x100; bank++)
++	{
++		uint32 low = 0x8000;
++
++		if (S9xEventBoard == EVENT_CC92)
++		{
++			if ((bank & 0x7f) > 0x1f)
++				continue;
++		}
++		else
++		{
++			if (bank >= 0x40 && bank < 0x80)
++				continue;
++			if (bank >= 0xc0)
++				low = 0;
++		}
++
++		for (uint32 addr = low; addr <= 0xffff; addr += 0x1000)
++			map_block((bank << 16) | addr);
++	}
++}
++
++void S9xEventReset (void)
++{
++	status = select_reg = timer_active = 0;
++	seconds_left = cycle_count = 0;
++	S9xEventMap();
++}
++
++// Called once per emulated frame.
++void S9xEventFrame (void)
++{
++	if (!timer_active)
++		return;
++
++	uint32 rate = Settings.PAL ? 21281370 : 21477272;
++	cycle_count += Timings.H_Max * Timings.V_Max;
++	if (cycle_count >= rate)
++	{
++		cycle_count -= rate;
++		if (--seconds_left == 0)
++		{
++			timer_active = 0;
++			status |= 0x02;	// time over
++		}
++	}
++}
++
++uint8 S9xGetEvent (uint32 address, uint8 openbus)
++{
++	address &= 0xffffff;
++	if (address == (S9xEventBoard == EVENT_CC92 ? 0xc00000u : 0x106000u))
++		return status;
++	return openbus;
++}
++
++void S9xSetEvent (uint8 byte, uint32 address)
++{
++	address &= 0xffffff;
++	if (address != (S9xEventBoard == EVENT_CC92 ? 0xe00000u : 0x206000u))
++		return;
++
++	select_reg = byte;
++	if (byte == 0x09)
++	{
++		timer_active = 1;
++		seconds_left = S9xEventMinutes * 60;
++		cycle_count  = 0;
++	}
++	S9xEventMap();
++}
++
++void S9xEventSaveState (uint8 *out)
++{
++	out[0] = status;
++	out[1] = select_reg;
++	out[2] = timer_active;
++	out[3] = 0;
++	for (int i = 0; i < 4; i++)
++	{
++		out[4 + i] = seconds_left >> (i * 8);
++		out[8 + i] = cycle_count >> (i * 8);
++	}
++}
++
++void S9xEventLoadState (const uint8 *in)
++{
++	status       = in[0];
++	select_reg   = in[1];
++	timer_active = in[2];
++	seconds_left = cycle_count = 0;
++	for (int i = 0; i < 4; i++)
++	{
++		seconds_left |= (uint32) in[4 + i] << (i * 8);
++		cycle_count  |= (uint32) in[8 + i] << (i * 8);
++	}
++	S9xEventMap();
++}
+diff --git a/event.h b/event.h
+new file mode 100644
+index 0000000..5fbb47c
+--- /dev/null
++++ b/event.h
+@@ -0,0 +1,23 @@
++// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
++// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
++#ifndef _EVENT_H_
++#define _EVENT_H_
++
++#include "snes9x.h"
++
++enum { EVENT_NONE = 0, EVENT_CC92, EVENT_PF94 };
++#define EVENT_STATE_SIZE 12
++
++extern int  S9xEventBoard;
++extern int  S9xEventMinutes;	// competition time limit (DIP switches), 3..18
++
++int   S9xEventDetect (const uint8 *rom, uint32 size);
++void  S9xEventMap (void);
++void  S9xEventReset (void);
++void  S9xEventFrame (void);
++uint8 S9xGetEvent (uint32 address, uint8 openbus);
++void  S9xSetEvent (uint8 byte, uint32 address);
++void  S9xEventSaveState (uint8 *out);
++void  S9xEventLoadState (const uint8 *in);
++
++#endif
+diff --git a/getset.h b/getset.h
+index bd3b365..4f4aa19 100644
+--- a/getset.h
++++ b/getset.h
+@@ -18,6 +18,8 @@
+ #include "bsx.h"
+ #include "msu1.h"
+ 
++#include "event.h"
++
+ #define addCyclesInMemoryAccess \
+ 	if (!CPU.InDMAorHDMA) \
+ 	{ \
+@@ -160,6 +162,11 @@ inline uint8 S9xGetByte (uint32 Address)
+ 			addCyclesInMemoryAccess;
+ 			return (byte);
+ 
++		case CMemory::MAP_EVENT:
++			byte = S9xGetEvent(Address, OpenBus);
++			addCyclesInMemoryAccess;
++			return (byte);
++
+ 		case CMemory::MAP_NONE:
+ 		default:
+ 			byte = OpenBus;
+@@ -329,6 +336,13 @@ inline uint16 S9xGetWord (uint32 Address, enum s9xwrap_t w = WRAP_NONE)
+ 			addCyclesInMemoryAccess;
+ 			return (word);
+ 
++		case CMemory::MAP_EVENT:
++			word  = S9xGetEvent(Address, OpenBus);
++			addCyclesInMemoryAccess;
++			word |= S9xGetEvent(Address + 1, OpenBus) << 8;
++			addCyclesInMemoryAccess;
++			return (word);
++
+ 		case CMemory::MAP_NONE:
+ 		default:
+ 			word = OpenBus | (OpenBus << 8);
+@@ -441,6 +455,11 @@ inline void S9xSetByte (uint8 Byte, uint32 Address)
+ 			addCyclesInMemoryAccess;
+ 			return;
+ 
++		case CMemory::MAP_EVENT:
++			S9xSetEvent(Byte, Address);
++			addCyclesInMemoryAccess;
++			return;
++
+ 		case CMemory::MAP_NONE:
+ 		default:
+ 			addCyclesInMemoryAccess;
+@@ -719,6 +738,23 @@ inline void S9xSetWord (uint16 Word, uint32 Address, enum s9xwrap_t w = WRAP_NON
+ 				return;
+ 			}
+ 
++		case CMemory::MAP_EVENT:
++			if (o)
++			{
++				S9xSetEvent(Word >> 8, Address + 1);
++				addCyclesInMemoryAccess;
++				S9xSetEvent((uint8) Word, Address);
++				addCyclesInMemoryAccess;
++			}
++			else
++			{
++				S9xSetEvent((uint8) Word, Address);
++				addCyclesInMemoryAccess;
++				S9xSetEvent(Word >> 8, Address + 1);
++				addCyclesInMemoryAccess;
++			}
++			return;
++
+ 		case CMemory::MAP_NONE:
+ 		default:
+ 			addCyclesInMemoryAccess_x2;
+diff --git a/libretro/Makefile.common b/libretro/Makefile.common
+index 2321bdd..4218ba5 100644
+--- a/libretro/Makefile.common
++++ b/libretro/Makefile.common
+@@ -39,6 +39,7 @@ SOURCES_CXX := $(CORE_DIR)/apu/apu.cpp \
+ 	       $(CORE_DIR)/globals.cpp \
+ 	       $(CORE_DIR)/loadzip.cpp \
+ 	       $(CORE_DIR)/memmap.cpp \
++	       $(CORE_DIR)/event.cpp \
+ 	       $(CORE_DIR)/ppu.cpp \
+ 	       $(CORE_DIR)/sa1.cpp \
+ 	       $(CORE_DIR)/sa1cpu.cpp \
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 3d092cf..9fc1830 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -5,6 +5,7 @@
+ #include "libretro_core_options.h"
+ 
+ #include "snes9x.h"
++#include "event.h"
+ extern "C" { extern uint8 TileMode7Hires; extern uint8 TileMode7HiresBilinear; }
+ #include "fxemu.h"
+ #include "memmap.h"
+@@ -431,6 +432,12 @@ static void update_variables(void)
+     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+         msu1_enhanced_pref = !strcmp(var.value, "enabled");
+ 
++    var.key = "snes9x_event_timer";
++    var.value = NULL;
++    S9xEventMinutes = 6;
++    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++        S9xEventMinutes = atoi(var.value);
++
+     var.key = "snes9x_mode7_hires";
+     var.value = NULL;
+     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index ea1aac0..fe5d7d8 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -672,6 +672,34 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "enabled"
+    },
++   {
++      "snes9x_event_timer",
++      "Competition Cartridge Time Limit",
++      NULL,
++      "Time limit for Campus Challenge '92 and PowerFest '94. Applies the next time a competition run starts.",
++      NULL,
++      NULL,
++      {
++         { "3", "3 minutos" },
++         { "4", "4 minutos" },
++         { "5", "5 minutos" },
++         { "6", "6 minutos" },
++         { "7", "7 minutos" },
++         { "8", "8 minutos" },
++         { "9", "9 minutos" },
++         { "10", "10 minutos" },
++         { "11", "11 minutos" },
++         { "12", "12 minutos" },
++         { "13", "13 minutos" },
++         { "14", "14 minutos" },
++         { "15", "15 minutos" },
++         { "16", "16 minutos" },
++         { "17", "17 minutos" },
++         { "18", "18 minutos" },
++         { NULL, NULL },
++      },
++      "6"
++   },
+    {
+       "snes9x_show_advanced_av_settings",
+       "Show Advanced Audio/Video Settings",
+diff --git a/memmap.cpp b/memmap.cpp
+index e068be0..9405477 100644
+--- a/memmap.cpp
++++ b/memmap.cpp
+@@ -20,6 +20,7 @@
+ #include <sys/stat.h>
+ 
+ #include "memmap.h"
++#include "event.h"
+ #include "s9xbridge.h"
+ 
+ uint8_t  *BridgeSRAM = 0;
+@@ -1373,6 +1374,22 @@ bool8 CMemory::LoadROMInt (int32 ROMfillSize)
+ 	ExtendedFormat = NOPE;
+ 
+ 	int	hi_score, lo_score;
++
++	// Competition boards hold four ROMs: identify them by hash and skip the
++	// single-ROM header and interleave heuristics.
++	S9xEventBoard = EVENT_NONE;
++	if (ROMfillSize > 0)
++		S9xEventBoard = S9xEventDetect(ROM, ROMfillSize);
++	if (S9xEventBoard != EVENT_NONE)
++	{
++		CalculatedSize = ROMfillSize;
++		LoROM = TRUE;
++		HiROM = FALSE;
++		InitROM();
++		S9xReset();
++		return TRUE;
++	}
++
+ 	int score_headered;
+ 	int score_nonheadered;
+ 
+@@ -2101,6 +2118,17 @@ void CMemory::InitROM (void)
+ 	//// Detect and initialize chips
+ 	//// detection codes are compatible with NSRT
+ 
++	if (S9xEventBoard != EVENT_NONE)
++	{
++		// The menu ROM header does not describe the board.
++		ROMType = 0x05;
++		ROMSpeed = 0x20;
++		ROMRegion = 1;
++		SRAMSize = 3;	// 8KB
++		ROMSize = 12;
++		strcpy(ROMName, S9xEventBoard == EVENT_CC92 ? "CAMPUS CHALLENGE 92" : "POWERFEST 94");
++	}
++
+ 	// DSP1/2/3/4
+ 	if (ROMType == 0x03)
+ 	{
+@@ -2119,10 +2147,18 @@ void CMemory::InitROM (void)
+ 			Settings.DSP = 1; // DSP1
+ 	}
+ 
++	if (S9xEventBoard != EVENT_NONE)
++		Settings.DSP = 1;
++
+ 	switch (Settings.DSP)
+ 	{
+ 		case 1:	// DSP1
+-			if (HiROM)
++			if (S9xEventBoard != EVENT_NONE)
++			{
++				DSP0.boundary = S9xEventBoard == EVENT_PF94 ? 0x7000 : 0xc000;
++				DSP0.maptype = S9xEventBoard == EVENT_PF94 ? M_DSP1_HIROM : M_DSP1_LOROM_S;
++			}
++			else if (HiROM)
+ 			{
+ 				DSP0.boundary = 0x7000;
+ 				DSP0.maptype = M_DSP1_HIROM;
+@@ -2286,7 +2322,9 @@ void CMemory::InitROM (void)
+ 	}
+ 	else
+ 	{
+-		if (Settings.BS)
++		if (S9xEventBoard != EVENT_NONE)
++			Map_EventMap();
++		else if (Settings.BS)
+ 			/* Do nothing */;
+ 		else if (Settings.SETA && Settings.SETA != ST_018)
+ 			Map_SetaDSPLoROMMap();
+@@ -2759,6 +2797,33 @@ void CMemory::Map_Initialize (void)
+ 	}
+ }
+ 
++void CMemory::Map_EventMap (void)
++{
++	map_System();
++
++	if (S9xEventBoard == EVENT_CC92)
++	{
++		map_DSP();	// 20-3f,a0-bf:8000-ffff
++		map_index(0x70, 0x7d, 0x0000, 0x7fff, MAP_LOROM_SRAM, MAP_TYPE_RAM);
++		map_index(0xf0, 0xff, 0x0000, 0x7fff, MAP_LOROM_SRAM, MAP_TYPE_RAM);
++		map_index(0xc0, 0xc0, 0x0000, 0x0fff, MAP_EVENT, MAP_TYPE_I_O);
++		map_index(0xe0, 0xe0, 0x0000, 0x0fff, MAP_EVENT, MAP_TYPE_I_O);
++	}
++	else
++	{
++		map_index(0x00, 0x0f, 0x6000, 0x7fff, MAP_DSP, MAP_TYPE_I_O);
++		map_index(0x80, 0x8f, 0x6000, 0x7fff, MAP_DSP, MAP_TYPE_I_O);
++		map_index(0x30, 0x3f, 0x6000, 0x7fff, MAP_HIROM_SRAM, MAP_TYPE_RAM);
++		map_index(0xb0, 0xbf, 0x6000, 0x7fff, MAP_HIROM_SRAM, MAP_TYPE_RAM);
++		map_index(0x10, 0x10, 0x6000, 0x6fff, MAP_EVENT, MAP_TYPE_I_O);
++		map_index(0x20, 0x20, 0x6000, 0x6fff, MAP_EVENT, MAP_TYPE_I_O);
++	}
++
++	map_WRAM();
++	map_WriteProtectROM();
++	S9xEventMap();	// ROM blocks, according to the select register
++}
++
+ void CMemory::Map_LoROMMap (void)
+ {
+ 	printf("Map_LoROMMap\n");
+diff --git a/memmap.h b/memmap.h
+index 712c21a..06c9eea 100644
+--- a/memmap.h
++++ b/memmap.h
+@@ -48,6 +48,7 @@ struct CMemory
+ 		MAP_C4,
+ 		MAP_OBC_RAM,
+ 		MAP_SETA_DSP,
++		MAP_EVENT,
+ 		MAP_SETA_RISC,
+ 		MAP_BSX,
+ 		MAP_NONE,
+@@ -147,6 +148,7 @@ struct CMemory
+ 	void	map_WriteProtectROM (void);
+ 	void	Map_Initialize (void);
+ 	void	Map_LoROMMap (void);
++	void	Map_EventMap (void);
+ 	void	Map_NoMAD1LoROMMap (void);
+ 	void	Map_JumboLoROMMap (void);
+ 	void	Map_ROM24MBSLoROMMap (void);
+diff --git a/snapshot.cpp b/snapshot.cpp
+index b392fbc..d1cf088 100644
+--- a/snapshot.cpp
++++ b/snapshot.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <assert.h>
+ #include "snes9x.h"
++#include "event.h"
+ #include "memmap.h"
+ #include "dma.h"
+ #include "apu/apu.h"
+@@ -1130,6 +1131,13 @@ void S9xFreezeToStream (ByteStream *stream)
+ 		FreezeStruct(stream, "MSU", &MSU1, SnapMSU1, COUNT(SnapMSU1));
+ 	}
+ 
++	if (S9xEventBoard)
++	{
++		uint8 event_state[EVENT_STATE_SIZE];
++		S9xEventSaveState(event_state);
++		FreezeBlock (stream, "EVT", event_state, EVENT_STATE_SIZE);
++	}
++
+ 	delete [] soundsnapshot;
+ }
+ 
+@@ -1179,6 +1187,7 @@ int S9xUnfreezeFromStream (ByteStream *stream)
+ 	uint8	*local_obc1_data     = NULL;
+ 	uint8	*local_spc7110       = NULL;
+ 	uint8	*local_srtc          = NULL;
++	uint8	*local_event         = NULL;
+ 	uint8	*local_rtc_data      = NULL;
+ 	uint8	*local_bsx_data      = NULL;
+ 	uint8	*local_msu1_data     = NULL;
+@@ -1321,6 +1330,14 @@ int S9xUnfreezeFromStream (ByteStream *stream)
+ 		if (result != SUCCESS && Settings.MSU1)
+ 			break;
+ 
++		if (S9xEventBoard)
++		{
++			// written last, after MSU1
++			result = UnfreezeBlockCopy(stream, "EVT", &local_event, EVENT_STATE_SIZE);
++			if (result != SUCCESS)
++				break;
++		}
++
+ 		result = SUCCESS;
+ 	} while (false);
+ 
+@@ -1481,6 +1498,9 @@ int S9xUnfreezeFromStream (ByteStream *stream)
+ 		CPU.Flags |= old_flags & (DEBUG_MODE_FLAG | TRACE_FLAG | SINGLE_STEP_FLAG | FRAME_ADVANCE_FLAG);
+ 		ICPU.ShiftedPB = Registers.PB << 16;
+ 		ICPU.ShiftedDB = Registers.DB << 16;
++		if (local_event)
++			S9xEventLoadState(local_event);
++
+ 		S9xSetPCBase(Registers.PBPC);
+ 		S9xUnpackStatus();
+ 		if(version < SNAPSHOT_VERSION_IRQ_2018)
+@@ -1533,7 +1553,10 @@ int S9xUnfreezeFromStream (ByteStream *stream)
+ 		if (local_spc7110)
+ 			S9xSPC7110PostLoadState();
+ 
+-		if (local_srtc)
++		if (local_event)
++		delete [] local_event;
++
++	if (local_srtc)
+ 			S9xSRTCPostLoadState();
+ 
+ 		if (local_bsx_data)
