@@ -52,10 +52,10 @@ index 0494810..8aded00 100644
  				// [NTSC]
 diff --git a/event.cpp b/event.cpp
 new file mode 100644
-index 0000000..18f0933
+index 0000000..d037906
 --- /dev/null
 +++ b/event.cpp
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,422 @@
 +// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
 +// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
 +#include <string.h>
@@ -269,51 +269,221 @@ index 0000000..18f0933
 +	S9xEventMap();
 +}
 +
-+// Draws MM:SS at the bottom centre of an RGB565 frame while a run is timed.
-+void S9xEventDrawClock (uint16 *screen, int pitch, int width, int height, int margin)
++// ---- on-screen clock ------------------------------------------------------
++
++float S9xEventClockX = 0.0f, S9xEventClockY = 1.0f;	// bottom left
++
++enum { BOX_W = 100, BOX_H = 56, EDGE = 6, OUT_MAX_W = 1208, OUT_MAX_H = 960 };
++
++static uint16 out_frame[OUT_MAX_W * OUT_MAX_H];
++static int    out_w = 0, out_h = 0;
++static bool   clock_shown = false, dragging = false, was_pressed = false;
++static int    grab_x, grab_y;
++static uint32 glint_frame = 0;
++
++#define RGB(r, g, b) ((uint16) ((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
++
++static void box_origin (int *x, int *y)
 +{
-+	// 5x7 glyphs for 0-9 and ':', one byte per row, bit 4 is the left column.
-+	static const uint8 font[11][7] =
++	*x = EDGE + (int) (S9xEventClockX * (out_w - BOX_W - 2 * EDGE) + 0.5f);
++	*y = EDGE + (int) (S9xEventClockY * (out_h - BOX_H - 2 * EDGE) + 0.5f);
++}
++
++static void fill (uint16 *box, int x, int y, int w, int h, uint16 c)
++{
++	for (int j = y; j < y + h; j++)
++		for (int i = x; i < x + w; i++)
++			if (i >= 0 && i < BOX_W && j >= 0 && j < BOX_H)
++				box[j * BOX_W + i] = c;
++}
++
++// Cut corners give the panel its shape.
++static bool inside (int x, int y, int inset)
++{
++	int l = x - inset, t = y - inset, r = BOX_W - 1 - inset - x, b = BOX_H - 1 - inset - y;
++	return l >= 0 && t >= 0 && r >= 0 && b >= 0 &&
++		   l + t >= 7 && r + t >= 7 && l + b >= 7 && r + b >= 7;
++}
++
++static void draw_label (uint16 *box, const char *text, int x, int y, uint16 c)
++{
++	static const char  letters[] = "TIMELF";
++	static const uint8 font[6][7] =
 +	{
-+		{14,17,19,21,25,17,14}, { 4,12, 4, 4, 4, 4,14}, {14,17, 1, 2, 4, 8,31},
-+		{31, 2, 4, 2, 1,17,14}, { 2, 6,10,18,31, 2, 2}, {31,16,30, 1, 1,17,14},
-+		{ 6, 8,16,30,17,17,14}, {31, 1, 2, 4, 8, 8, 8}, {14,17,17,14,17,17,14},
-+		{14,17,17,15, 1, 2,12}, { 0, 4, 4, 0, 4, 4, 0}
++		{31, 4, 4, 4, 4, 4, 4}, {14, 4, 4, 4, 4, 4,14}, {17,27,21,21,17,17,17},
++		{31,16,16,30,16,16,31}, {16,16,16,16,16,16,31}, {31,16,16,30,16,16,16}
 +	};
 +
++	for (; *text; text++, x += 6)
++	{
++		const char *p = strchr(letters, *text);
++		if (!p)
++			continue;
++		for (int j = 0; j < 7; j++)
++			for (int i = 0; i < 5; i++)
++				if (font[p - letters][j] & (16 >> i))
++					fill(box, x + i, y + j, 1, 1, c);
++	}
++}
++
++// Seven-segment digit, 14 x 23.
++static void draw_digit (uint16 *box, int d, int x, int y, uint16 c)
++{
++	static const uint8 seg[10] = { 0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f };
++	static const int   at[7][4] =	// x, y, w, h for segments a..g
++	{
++		{2, 0,10, 3}, {11, 2, 3, 9}, {11,12, 3, 9}, {2,20,10, 3},
++		{0,12, 3, 9}, { 0, 2, 3, 9}, { 2,10,10, 3}
++	};
++
++	for (int s = 0; s < 7; s++)
++		if (seg[d] & (1 << s))
++			fill(box, x + at[s][0], y + at[s][1], at[s][2], at[s][3], c);
++}
++
++static void draw_box (uint16 *box, uint32 t, bool elapsed, bool low)
++{
++	for (int y = 0; y < BOX_H; y++)
++		for (int x = 0; x < BOX_W; x++)
++			if (inside(x, y, 0))
++				box[y * BOX_W + x] = !inside(x, y, 2) ? RGB(40, 190, 215) :	// border
++									 !inside(x, y, 4) ? RGB(8, 40, 52) :
++									 RGB(10, 56 - y / 3, 70 - y / 3);
++
++	fill(box, 62, 3, 24, 3, RGB(110, 235, 255));		// top accent
++	fill(box, 8, BOX_H - 5, 20, 2, RGB(110, 235, 255));
++	for (int i = 0; i < 6; i++)							// orange stripes
++		for (int j = 0; j < 4; j++)
++			fill(box, 62 + i * 5 + (3 - j), BOX_H - 7 + j, 3, 1, RGB(255, 150, 30));
++
++	draw_label(box, elapsed ? "TIME" : "TIME LEFT", 9, 9, RGB(175, 230, 240));
++
++	const uint16 c = low ? RGB(255, 70, 60) : RGB(125, 240, 255);
++	draw_digit(box, t / 600,     10, 21, c);
++	draw_digit(box, t / 60 % 10, 27, 21, c);
++	fill(box, 46, 27, 4, 4, c);
++	fill(box, 46, 36, 4, 4, c);
++	draw_digit(box, t % 60 / 10, 56, 21, c);
++	draw_digit(box, t % 10,      73, 21, c);
++}
++
++// A band of light crossing from the top left to the bottom right corner.
++static uint16 glint (uint16 colour, int x, int y)
++{
++	const int half = 16;
++	int pos  = (int) (glint_frame % 150) * 2 - half;	// one pass every 2.5 s
++	int dist = x + y - pos;
++	if (dist < 0)
++		dist = -dist;
++	if (dist >= half)
++		return colour;
++
++	int a = (half - dist) * 10;	// 0..160 of 256
++	int r = colour >> 11, g = (colour >> 5) & 63, b = colour & 31;
++	r += (31 - r) * a >> 8;
++	g += (63 - g) * a >> 8;
++	b += (31 - b) * a >> 8;
++	return (uint16) ((r << 11) | (g << 5) | b);
++}
++
++bool S9xEventPresent (const uint16 *src, int src_pitch, int *width, int *height, const uint16 **out, int *out_pitch)
++{
++	clock_shown = false;
 +	if (!S9xEventBoard || !timer_active || S9xEventClock == EVENT_CLOCK_OFF)
-+		return;
++	{
++		dragging = false;
++		return false;
++	}
 +
-+	uint32 t = seconds_left;
-+	if (S9xEventClock == EVENT_CLOCK_ELAPSED)
-+		t = run_seconds - seconds_left;
++	const int w = *width, h = *height;
++	const int sx = w <= 256 ? 4 : 2;
++	const int sy = h <= 240 ? 4 : 2;
++	if (w * sx > OUT_MAX_W || h * sy > OUT_MAX_H)
++		return false;
 +
-+	const int text[5] = { (int) (t / 600), (int) (t / 60 % 10), 10, (int) (t % 60 / 10), (int) (t % 10) };
-+	const int sx = width > 256 ? 2 : 1;
-+	const int sy = height > 239 ? 2 : 1;
-+	const int w = 31, h = 9;	// box size in SNES pixels
-+	const int left = (width / sx - w) / 2;
-+	const int top  = height / sy - h - margin;
++	out_w = w * sx;
++	out_h = h * sy;
 +
 +	for (int y = 0; y < h; y++)
++	{
++		const uint16 *in = src + y * src_pitch;
++		uint16 *row = out_frame + y * sy * out_w;
 +		for (int x = 0; x < w; x++)
-+		{
-+			int  gx = (x - 1) % 6, gy = y - 1;
-+			bool lit = x >= 1 && x < 30 && gx < 5 && gy >= 0 && gy < 7 &&
-+					   (font[text[(x - 1) / 6]][gy] & (16 >> gx));
-+			uint16 colour = !lit ? 0x0000 : (seconds_left <= 30 ? 0xf800 : 0xffff);
++			for (int i = 0; i < sx; i++)
++				row[x * sx + i] = in[x];
++		for (int j = 1; j < sy; j++)
++			memcpy(row + j * out_w, row, out_w * sizeof(uint16));
++	}
 +
-+			for (int j = 0; j < sy; j++)
-+				for (int i = 0; i < sx; i++)
-+					screen[((top + y) * sy + j) * pitch + (left + x) * sx + i] = colour;
++	uint32 t = seconds_left;
++	bool elapsed = S9xEventClock == EVENT_CLOCK_ELAPSED;
++	if (elapsed)
++		t = run_seconds - seconds_left;
++
++	static uint16 box[BOX_W * BOX_H];
++	draw_box(box, t, elapsed, seconds_left <= 30);
++	glint_frame++;
++
++	int left, top;
++	box_origin(&left, &top);
++	for (int y = 0; y < BOX_H; y++)
++		for (int x = 0; x < BOX_W; x++)
++			if (inside(x, y, 0))
++				out_frame[(top + y) * out_w + left + x] = glint(box[y * BOX_W + x], x, y);
++
++	clock_shown = true;
++	*width = out_w;
++	*height = out_h;
++	*out = out_frame;
++	*out_pitch = out_w * sizeof(uint16);
++	return true;
++}
++
++static float clamp01 (float v)
++{
++	return v < 0 ? 0 : v > 1 ? 1 : v;
++}
++
++bool S9xEventTouch (bool pressed, int x, int y)
++{
++	bool released = false;
++
++	if (!pressed)
++	{
++		released = dragging;
++		dragging = false;
++	}
++	else if (clock_shown && x >= -0x7fff && y >= -0x7fff)
++	{
++		int px = (int) ((int64) (x + 0x7fff) * out_w / 0xfffe);
++		int py = (int) ((int64) (y + 0x7fff) * out_h / 0xfffe);
++		int left, top;
++		box_origin(&left, &top);
++
++		// a finger is wider than the panel edge, so allow some slack
++		if (!was_pressed && px >= left - 24 && px < left + BOX_W + 24 && py >= top - 24 && py < top + BOX_H + 24)
++		{
++			dragging = true;
++			grab_x = px - left;
++			grab_y = py - top;
 +		}
++
++		if (dragging)
++		{
++			S9xEventClockX = clamp01((float) (px - grab_x - EDGE) / (out_w - BOX_W - 2 * EDGE));
++			S9xEventClockY = clamp01((float) (py - grab_y - EDGE) / (out_h - BOX_H - 2 * EDGE));
++		}
++	}
++
++	was_pressed = pressed;
++	return released;
 +}
 diff --git a/event.h b/event.h
 new file mode 100644
-index 0000000..18359e2
+index 0000000..dd0785e
 --- /dev/null
 +++ b/event.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,34 @@
 +// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
 +// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
 +#ifndef _EVENT_H_
@@ -329,7 +499,14 @@ index 0000000..18359e2
 +
 +enum { EVENT_CLOCK_REMAINING = 0, EVENT_CLOCK_ELAPSED, EVENT_CLOCK_OFF };
 +extern int  S9xEventClock;		// on-screen clock mode
-+void  S9xEventDrawClock (uint16 *screen, int pitch, int width, int height, int margin);
++
++// The clock is drawn on an enlarged copy of the finished frame so it keeps its
++// detail. Returns false (and changes nothing) when there is no clock to show.
++bool  S9xEventPresent (const uint16 *src, int src_pitch, int *width, int *height, const uint16 **out, int *out_pitch);
++// Touch dragging. x and y are -0x7fff..0x7fff across the picture.
++// Returns true when the finger has just let go of a moved clock.
++bool  S9xEventTouch (bool pressed, int x, int y);
++extern float S9xEventClockX, S9xEventClockY;	// 0..1 across the free area
 +
 +int   S9xEventDetect (const uint8 *rom, uint32 size);
 +void  S9xEventMap (void);
@@ -429,7 +606,7 @@ index 2321bdd..4218ba5 100644
  	       $(CORE_DIR)/sa1.cpp \
  	       $(CORE_DIR)/sa1cpu.cpp \
 diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
-index 3d092cf..ec8742a 100644
+index 3d092cf..fb782b5 100644
 --- a/libretro/libretro.cpp
 +++ b/libretro/libretro.cpp
 @@ -5,6 +5,7 @@
@@ -440,7 +617,15 @@ index 3d092cf..ec8742a 100644
  extern "C" { extern uint8 TileMode7Hires; extern uint8 TileMode7HiresBilinear; }
  #include "fxemu.h"
  #include "memmap.h"
-@@ -431,6 +432,23 @@ static void update_variables(void)
+@@ -77,6 +78,7 @@ static retro_video_refresh_t video_cb = NULL;
+ static retro_audio_sample_t audio_cb = NULL;
+ static retro_audio_sample_batch_t audio_batch_cb = NULL;
+ static retro_input_poll_t poll_cb = NULL;
++static void clock_position(bool save);
+ static retro_input_state_t input_state_cb = NULL;
+ 
+ static bool libretro_supports_option_categories = false;
+@@ -431,6 +433,23 @@ static void update_variables(void)
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
          msu1_enhanced_pref = !strcmp(var.value, "enabled");
  
@@ -464,17 +649,105 @@ index 3d092cf..ec8742a 100644
      var.key = "snes9x_mode7_hires";
      var.value = NULL;
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-@@ -2475,6 +2493,10 @@ bool8 S9xDeinitUpdate(int width, int height)
-     static int burst_phase = 0;
-     int overscan_offset = 0;
+@@ -1162,6 +1181,11 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+     info->geometry.max_width = MAX_SNES_WIDTH_NTSC > MAX_SNES_WIDTH_4X
+                                    ? MAX_SNES_WIDTH_NTSC : MAX_SNES_WIDTH_4X;
+     info->geometry.max_height = MAX_SNES_HEIGHT;
++    // room for the enlarged frame that carries the competition clock
++    if (info->geometry.max_width < 1208)
++        info->geometry.max_width = 1208;
++    if (info->geometry.max_height < 960)
++        info->geometry.max_height = 960;
+     info->geometry.aspect_ratio = get_aspect_ratio(width, height);
+     /* What the core actually emits: the DSP's own rate, or the enhanced
+        44.1 kHz cadence when the MSU-1 path is upsampling. */
+@@ -1740,6 +1764,8 @@ void retro_init(void)
+     else
+         snprintf(retro_save_directory, sizeof(retro_save_directory), "%s", ".");
  
-+    // clock stays above the rows that overscan cropping removes
-+    S9xEventDrawClock((uint16 *) GFX.Screen, GFX.RealPPL, width, height,
-+                      crop_overscan_mode == OVERSCAN_CROP_12 ? 16 : 10);
++    clock_position(false);
 +
-     if (crop_overscan_mode == OVERSCAN_CROP_ON)
+     // State that SNES9X supports achievements.
+     bool achievements = true;
+     environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &achievements);
+@@ -2316,6 +2342,12 @@ void retro_run()
+     }
+ 
+     poll_cb();
++
++    if (S9xEventBoard &&
++        S9xEventTouch(input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0,
++                      input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X),
++                      input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y)))
++        clock_position(true);
+     report_buttons();
+     S9xMainLoop();
+ 
+@@ -2470,6 +2502,41 @@ bool retro_unserialize(const void* data, size_t size)
+     return true;
+ }
+ 
++// Every finished frame goes through here so the competition clock can be added.
++static void present_frame(const uint16 *frame, int width, int height, size_t pitch)
++{
++    const uint16 *out;
++    int out_pitch;
++    if (S9xEventPresent(frame, (int) (pitch / 2), &width, &height, &out, &out_pitch))
++    {
++        frame = out;
++        pitch = out_pitch;
++    }
++    video_cb(frame, width, height, pitch);
++}
++
++// The clock position is kept in the save directory between sessions.
++static void clock_position(bool save)
++{
++    char path[4200];
++    snprintf(path, sizeof(path), "%s/snes9x_reloj.txt", retro_save_directory);
++    FILE *f = fopen(path, save ? "w" : "r");
++    if (!f)
++        return;
++    if (save)
++        fprintf(f, "%d %d\n", (int) (S9xEventClockX * 10000), (int) (S9xEventClockY * 10000));
++    else
++    {
++        int x, y;
++        if (fscanf(f, "%d %d", &x, &y) == 2 && x >= 0 && x <= 10000 && y >= 0 && y <= 10000)
++        {
++            S9xEventClockX = x / 10000.0f;
++            S9xEventClockY = y / 10000.0f;
++        }
++    }
++    fclose(f);
++}
++
+ bool8 S9xDeinitUpdate(int width, int height)
+ {
+     static int burst_phase = 0;
+@@ -2571,7 +2638,7 @@ bool8 S9xDeinitUpdate(int width, int height)
+         else
+             snes_ntsc_blit(snes_ntsc, GFX.Screen, GFX.Pitch / 2, burst_phase, width, height, snes_ntsc_buffer, MAX_SNES_WIDTH_NTSC * 2);
+ 
+-        video_cb(snes_ntsc_buffer + ((int)(MAX_SNES_WIDTH_NTSC) * overscan_offset), SNES_NTSC_OUT_WIDTH(256), height, MAX_SNES_WIDTH_NTSC * 2);
++        present_frame(snes_ntsc_buffer + ((int)(MAX_SNES_WIDTH_NTSC) * overscan_offset), SNES_NTSC_OUT_WIDTH(256), height, MAX_SNES_WIDTH_NTSC * 2);
+     }
+     else if (width == MAX_SNES_WIDTH && hires_blend)
      {
-         if (height > SNES_HEIGHT * 2)
+@@ -2617,11 +2684,11 @@ bool8 S9xDeinitUpdate(int width, int height)
+             width >>= 1;
+         }
+ 
+-        video_cb(GFX.Screen + ((int)(GFX.Pitch >> 1) * overscan_offset), width, height, GFX.Pitch);
++        present_frame(GFX.Screen + ((int)(GFX.Pitch >> 1) * overscan_offset), width, height, GFX.Pitch);
+     }
+     else
+     {
+-        video_cb(GFX.Screen + ((int)(GFX.Pitch >> 1) * overscan_offset), width, height, GFX.Pitch);
++        present_frame(GFX.Screen + ((int)(GFX.Pitch >> 1) * overscan_offset), width, height, GFX.Pitch);
+     }
+ 
+     return TRUE;
 diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
 index ea1aac0..4dd458d 100644
 --- a/libretro/libretro_core_options.h
