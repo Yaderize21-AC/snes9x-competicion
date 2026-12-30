@@ -52,10 +52,10 @@ index 0494810..8aded00 100644
  				// [NTSC]
 diff --git a/event.cpp b/event.cpp
 new file mode 100644
-index 0000000..9675265
+index 0000000..18f0933
 --- /dev/null
 +++ b/event.cpp
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,252 @@
 +// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
 +// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
 +#include <string.h>
@@ -65,10 +65,11 @@ index 0000000..9675265
 +#include "event.h"
 +
 +int S9xEventBoard   = EVENT_NONE;
-+int S9xEventMinutes = 6;
++int S9xEventSeconds = 381;	// 6:21
 +int S9xEventClock   = EVENT_CLOCK_REMAINING;
 +
-+static uint8  status, select_reg, timer_active, run_minutes;
++static uint8  status, select_reg, timer_active;
++static uint32 run_seconds;
 +static uint32 seconds_left, cycle_count;
 +
 +int S9xEventDetect (const uint8 *rom, uint32 size)
@@ -189,7 +190,8 @@ index 0000000..9675265
 +
 +void S9xEventReset (void)
 +{
-+	status = select_reg = timer_active = run_minutes = 0;
++	status = select_reg = timer_active = 0;
++	run_seconds = 0;
 +	seconds_left = cycle_count = 0;
 +	S9xEventMap();
 +}
@@ -231,8 +233,8 @@ index 0000000..9675265
 +	if (byte == 0x09)
 +	{
 +		timer_active = 1;
-+		run_minutes  = S9xEventMinutes;
-+		seconds_left = run_minutes * 60;
++		run_seconds  = S9xEventSeconds;
++		seconds_left = run_seconds;
 +		cycle_count  = 0;
 +	}
 +	S9xEventMap();
@@ -243,12 +245,13 @@ index 0000000..9675265
 +	out[0] = status;
 +	out[1] = select_reg;
 +	out[2] = timer_active;
-+	out[3] = run_minutes;
++	out[3] = 0;
++	out[4] = seconds_left;
++	out[5] = seconds_left >> 8;
++	out[6] = run_seconds;
++	out[7] = run_seconds >> 8;
 +	for (int i = 0; i < 4; i++)
-+	{
-+		out[4 + i] = seconds_left >> (i * 8);
 +		out[8 + i] = cycle_count >> (i * 8);
-+	}
 +}
 +
 +void S9xEventLoadState (const uint8 *in)
@@ -256,13 +259,13 @@ index 0000000..9675265
 +	status       = in[0];
 +	select_reg   = in[1];
 +	timer_active = in[2];
-+	run_minutes  = in[3];
-+	seconds_left = cycle_count = 0;
++	seconds_left = in[4] | (in[5] << 8);
++	run_seconds  = in[6] | (in[7] << 8);
++	if (run_seconds < seconds_left)	// state from an earlier build
++		run_seconds = in[3] * 60;
++	cycle_count = 0;
 +	for (int i = 0; i < 4; i++)
-+	{
-+		seconds_left |= (uint32) in[4 + i] << (i * 8);
-+		cycle_count  |= (uint32) in[8 + i] << (i * 8);
-+	}
++		cycle_count |= (uint32) in[8 + i] << (i * 8);
 +	S9xEventMap();
 +}
 +
@@ -283,7 +286,7 @@ index 0000000..9675265
 +
 +	uint32 t = seconds_left;
 +	if (S9xEventClock == EVENT_CLOCK_ELAPSED)
-+		t = run_minutes * 60 - seconds_left;
++		t = run_seconds - seconds_left;
 +
 +	const int text[5] = { (int) (t / 600), (int) (t / 60 % 10), 10, (int) (t % 60 / 10), (int) (t % 10) };
 +	const int sx = width > 256 ? 2 : 1;
@@ -307,7 +310,7 @@ index 0000000..9675265
 +}
 diff --git a/event.h b/event.h
 new file mode 100644
-index 0000000..e0d306e
+index 0000000..18359e2
 --- /dev/null
 +++ b/event.h
 @@ -0,0 +1,27 @@
@@ -322,7 +325,7 @@ index 0000000..e0d306e
 +#define EVENT_STATE_SIZE 12
 +
 +extern int  S9xEventBoard;
-+extern int  S9xEventMinutes;	// competition time limit (DIP switches), 3..18
++extern int  S9xEventSeconds;	// competition time limit in seconds
 +
 +enum { EVENT_CLOCK_REMAINING = 0, EVENT_CLOCK_ELAPSED, EVENT_CLOCK_OFF };
 +extern int  S9xEventClock;		// on-screen clock mode
@@ -426,7 +429,7 @@ index 2321bdd..4218ba5 100644
  	       $(CORE_DIR)/sa1.cpp \
  	       $(CORE_DIR)/sa1cpu.cpp \
 diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
-index 3d092cf..dc2c660 100644
+index 3d092cf..ec8742a 100644
 --- a/libretro/libretro.cpp
 +++ b/libretro/libretro.cpp
 @@ -5,6 +5,7 @@
@@ -437,15 +440,19 @@ index 3d092cf..dc2c660 100644
  extern "C" { extern uint8 TileMode7Hires; extern uint8 TileMode7HiresBilinear; }
  #include "fxemu.h"
  #include "memmap.h"
-@@ -431,6 +432,19 @@ static void update_variables(void)
+@@ -431,6 +432,23 @@ static void update_variables(void)
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
          msu1_enhanced_pref = !strcmp(var.value, "enabled");
  
 +    var.key = "snes9x_event_timer";
 +    var.value = NULL;
-+    S9xEventMinutes = 6;
++    S9xEventSeconds = 6 * 60 + 21;
 +    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-+        S9xEventMinutes = atoi(var.value);
++    {
++        int minutes = 0, seconds = 0;
++        if (sscanf(var.value, "%d:%d", &minutes, &seconds) == 2)
++            S9xEventSeconds = minutes * 60 + seconds;
++    }
 +
 +    var.key = "snes9x_event_clock";
 +    var.value = NULL;
@@ -457,7 +464,7 @@ index 3d092cf..dc2c660 100644
      var.key = "snes9x_mode7_hires";
      var.value = NULL;
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-@@ -2475,6 +2489,10 @@ bool8 S9xDeinitUpdate(int width, int height)
+@@ -2475,6 +2493,10 @@ bool8 S9xDeinitUpdate(int width, int height)
      static int burst_phase = 0;
      int overscan_offset = 0;
  
@@ -469,10 +476,10 @@ index 3d092cf..dc2c660 100644
      {
          if (height > SNES_HEIGHT * 2)
 diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
-index ea1aac0..815e64d 100644
+index ea1aac0..4dd458d 100644
 --- a/libretro/libretro_core_options.h
 +++ b/libretro/libretro_core_options.h
-@@ -672,6 +672,49 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+@@ -672,6 +672,50 @@ struct retro_core_option_v2_definition option_defs_us[] = {
        },
        "enabled"
     },
@@ -499,25 +506,26 @@ index ea1aac0..815e64d 100644
 +      NULL,
 +      NULL,
 +      {
-+         { "3", "3 minutos" },
-+         { "4", "4 minutos" },
-+         { "5", "5 minutos" },
-+         { "6", "6 minutos" },
-+         { "7", "7 minutos" },
-+         { "8", "8 minutos" },
-+         { "9", "9 minutos" },
-+         { "10", "10 minutos" },
-+         { "11", "11 minutos" },
-+         { "12", "12 minutos" },
-+         { "13", "13 minutos" },
-+         { "14", "14 minutos" },
-+         { "15", "15 minutos" },
-+         { "16", "16 minutos" },
-+         { "17", "17 minutos" },
-+         { "18", "18 minutos" },
++         { "6:21", "6:21 (RetroUSB)" },
++         { "3:00", "3:00" },
++         { "4:00", "4:00" },
++         { "5:00", "5:00" },
++         { "6:00", "6:00" },
++         { "7:00", "7:00" },
++         { "8:00", "8:00" },
++         { "9:00", "9:00" },
++         { "10:00", "10:00" },
++         { "11:00", "11:00" },
++         { "12:00", "12:00" },
++         { "13:00", "13:00" },
++         { "14:00", "14:00" },
++         { "15:00", "15:00" },
++         { "16:00", "16:00" },
++         { "17:00", "17:00" },
++         { "18:00", "18:00" },
 +         { NULL, NULL },
 +      },
-+      "6"
++      "6:21"
 +   },
     {
        "snes9x_show_advanced_av_settings",
