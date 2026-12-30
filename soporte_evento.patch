@@ -52,10 +52,10 @@ index 0494810..8aded00 100644
  				// [NTSC]
 diff --git a/event.cpp b/event.cpp
 new file mode 100644
-index 0000000..d2bb56b
+index 0000000..9675265
 --- /dev/null
 +++ b/event.cpp
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,249 @@
 +// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
 +// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
 +#include <string.h>
@@ -66,8 +66,9 @@ index 0000000..d2bb56b
 +
 +int S9xEventBoard   = EVENT_NONE;
 +int S9xEventMinutes = 6;
++int S9xEventClock   = EVENT_CLOCK_REMAINING;
 +
-+static uint8  status, select_reg, timer_active;
++static uint8  status, select_reg, timer_active, run_minutes;
 +static uint32 seconds_left, cycle_count;
 +
 +int S9xEventDetect (const uint8 *rom, uint32 size)
@@ -188,7 +189,7 @@ index 0000000..d2bb56b
 +
 +void S9xEventReset (void)
 +{
-+	status = select_reg = timer_active = 0;
++	status = select_reg = timer_active = run_minutes = 0;
 +	seconds_left = cycle_count = 0;
 +	S9xEventMap();
 +}
@@ -230,7 +231,8 @@ index 0000000..d2bb56b
 +	if (byte == 0x09)
 +	{
 +		timer_active = 1;
-+		seconds_left = S9xEventMinutes * 60;
++		run_minutes  = S9xEventMinutes;
++		seconds_left = run_minutes * 60;
 +		cycle_count  = 0;
 +	}
 +	S9xEventMap();
@@ -241,7 +243,7 @@ index 0000000..d2bb56b
 +	out[0] = status;
 +	out[1] = select_reg;
 +	out[2] = timer_active;
-+	out[3] = 0;
++	out[3] = run_minutes;
 +	for (int i = 0; i < 4; i++)
 +	{
 +		out[4 + i] = seconds_left >> (i * 8);
@@ -254,6 +256,7 @@ index 0000000..d2bb56b
 +	status       = in[0];
 +	select_reg   = in[1];
 +	timer_active = in[2];
++	run_minutes  = in[3];
 +	seconds_left = cycle_count = 0;
 +	for (int i = 0; i < 4; i++)
 +	{
@@ -262,12 +265,52 @@ index 0000000..d2bb56b
 +	}
 +	S9xEventMap();
 +}
++
++// Draws MM:SS at the bottom centre of an RGB565 frame while a run is timed.
++void S9xEventDrawClock (uint16 *screen, int pitch, int width, int height, int margin)
++{
++	// 5x7 glyphs for 0-9 and ':', one byte per row, bit 4 is the left column.
++	static const uint8 font[11][7] =
++	{
++		{14,17,19,21,25,17,14}, { 4,12, 4, 4, 4, 4,14}, {14,17, 1, 2, 4, 8,31},
++		{31, 2, 4, 2, 1,17,14}, { 2, 6,10,18,31, 2, 2}, {31,16,30, 1, 1,17,14},
++		{ 6, 8,16,30,17,17,14}, {31, 1, 2, 4, 8, 8, 8}, {14,17,17,14,17,17,14},
++		{14,17,17,15, 1, 2,12}, { 0, 4, 4, 0, 4, 4, 0}
++	};
++
++	if (!S9xEventBoard || !timer_active || S9xEventClock == EVENT_CLOCK_OFF)
++		return;
++
++	uint32 t = seconds_left;
++	if (S9xEventClock == EVENT_CLOCK_ELAPSED)
++		t = run_minutes * 60 - seconds_left;
++
++	const int text[5] = { (int) (t / 600), (int) (t / 60 % 10), 10, (int) (t % 60 / 10), (int) (t % 10) };
++	const int sx = width > 256 ? 2 : 1;
++	const int sy = height > 239 ? 2 : 1;
++	const int w = 31, h = 9;	// box size in SNES pixels
++	const int left = (width / sx - w) / 2;
++	const int top  = height / sy - h - margin;
++
++	for (int y = 0; y < h; y++)
++		for (int x = 0; x < w; x++)
++		{
++			int  gx = (x - 1) % 6, gy = y - 1;
++			bool lit = x >= 1 && x < 30 && gx < 5 && gy >= 0 && gy < 7 &&
++					   (font[text[(x - 1) / 6]][gy] & (16 >> gx));
++			uint16 colour = !lit ? 0x0000 : (seconds_left <= 30 ? 0xf800 : 0xffff);
++
++			for (int j = 0; j < sy; j++)
++				for (int i = 0; i < sx; i++)
++					screen[((top + y) * sy + j) * pitch + (left + x) * sx + i] = colour;
++		}
++}
 diff --git a/event.h b/event.h
 new file mode 100644
-index 0000000..5fbb47c
+index 0000000..e0d306e
 --- /dev/null
 +++ b/event.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,27 @@
 +// Nintendo competition boards (SNES-EVENT): Campus Challenge '92 and PowerFest '94.
 +// Board behaviour follows the high-level emulation in bsnes-jg (GPLv3).
 +#ifndef _EVENT_H_
@@ -280,6 +323,10 @@ index 0000000..5fbb47c
 +
 +extern int  S9xEventBoard;
 +extern int  S9xEventMinutes;	// competition time limit (DIP switches), 3..18
++
++enum { EVENT_CLOCK_REMAINING = 0, EVENT_CLOCK_ELAPSED, EVENT_CLOCK_OFF };
++extern int  S9xEventClock;		// on-screen clock mode
++void  S9xEventDrawClock (uint16 *screen, int pitch, int width, int height, int margin);
 +
 +int   S9xEventDetect (const uint8 *rom, uint32 size);
 +void  S9xEventMap (void);
@@ -379,7 +426,7 @@ index 2321bdd..4218ba5 100644
  	       $(CORE_DIR)/sa1.cpp \
  	       $(CORE_DIR)/sa1cpu.cpp \
 diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
-index 3d092cf..9fc1830 100644
+index 3d092cf..dc2c660 100644
 --- a/libretro/libretro.cpp
 +++ b/libretro/libretro.cpp
 @@ -5,6 +5,7 @@
@@ -390,7 +437,7 @@ index 3d092cf..9fc1830 100644
  extern "C" { extern uint8 TileMode7Hires; extern uint8 TileMode7HiresBilinear; }
  #include "fxemu.h"
  #include "memmap.h"
-@@ -431,6 +432,12 @@ static void update_variables(void)
+@@ -431,6 +432,19 @@ static void update_variables(void)
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
          msu1_enhanced_pref = !strcmp(var.value, "enabled");
  
@@ -400,17 +447,50 @@ index 3d092cf..9fc1830 100644
 +    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
 +        S9xEventMinutes = atoi(var.value);
 +
++    var.key = "snes9x_event_clock";
++    var.value = NULL;
++    S9xEventClock = EVENT_CLOCK_REMAINING;
++    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++        S9xEventClock = !strcmp(var.value, "elapsed") ? EVENT_CLOCK_ELAPSED :
++                        !strcmp(var.value, "off") ? EVENT_CLOCK_OFF : EVENT_CLOCK_REMAINING;
++
      var.key = "snes9x_mode7_hires";
      var.value = NULL;
      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+@@ -2475,6 +2489,10 @@ bool8 S9xDeinitUpdate(int width, int height)
+     static int burst_phase = 0;
+     int overscan_offset = 0;
+ 
++    // clock stays above the rows that overscan cropping removes
++    S9xEventDrawClock((uint16 *) GFX.Screen, GFX.RealPPL, width, height,
++                      crop_overscan_mode == OVERSCAN_CROP_12 ? 16 : 10);
++
+     if (crop_overscan_mode == OVERSCAN_CROP_ON)
+     {
+         if (height > SNES_HEIGHT * 2)
 diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
-index ea1aac0..fe5d7d8 100644
+index ea1aac0..815e64d 100644
 --- a/libretro/libretro_core_options.h
 +++ b/libretro/libretro_core_options.h
-@@ -672,6 +672,34 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+@@ -672,6 +672,49 @@ struct retro_core_option_v2_definition option_defs_us[] = {
        },
        "enabled"
     },
++   {
++      "snes9x_event_clock",
++      "Competition Cartridge On-Screen Clock",
++      NULL,
++      "Show the competition time on screen while a run is being timed.",
++      NULL,
++      NULL,
++      {
++         { "remaining", "Tiempo restante" },
++         { "elapsed",   "Tiempo transcurrido" },
++         { "off",       "Oculto" },
++         { NULL, NULL },
++      },
++      "remaining"
++   },
 +   {
 +      "snes9x_event_timer",
 +      "Competition Cartridge Time Limit",
